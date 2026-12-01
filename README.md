@@ -25,6 +25,7 @@ The demo registers `catalog` on the producer, exports one immutable epoch to bot
 ```text
 GET  /v1/state
 GET  /v1/services
+GET  /v1/services/{uid}/snapshot
 GET  /v1/outbox/{peer}
 GET  /v1/imports
 GET  /v1/imports/{namespace}/{name}
@@ -55,6 +56,23 @@ curl -fsS -X POST -H 'Content-Type: application/json' \
 ```
 
 `POST /v1/exchange/sync/{peer}` sends pending records. The receiver normally reconciles the new inbox rows immediately. Repeating the call resends only unacknowledged records, and a duplicate sequence must carry the original digest.
+
+### Change one instance without rewriting the endpoint set
+
+Read the immutable snapshot or change a single endpoint in place. The snapshot is a frozen, digest-stable revision; unchanged reads do not re-copy or re-sort the full endpoint set:
+
+```bash
+curl -fsS http://127.0.0.1:18080/v1/services/catalog-uid/snapshot
+
+curl -fsS -X PUT -H 'Content-Type: application/json' \
+  --data '{"endpoint":{"uid":"catalog-east-2","host":"fixture-east","instance_generation":2}}' \
+  http://127.0.0.1:18080/v1/services/catalog-uid/endpoints/catalog-east-2
+
+curl -fsS -X DELETE \
+  http://127.0.0.1:18080/v1/services/catalog-uid/endpoints/catalog-east-1
+```
+
+A per-endpoint upsert or delete touches only that UID, so concurrent changes to other endpoints are preserved. `PUT /v1/services/{uid}/endpoints` still replaces the whole set atomically when that is intended. The snapshot digest depends only on service content, so a cache miss or restart reproduces the same digest.
 
 ### Change a port contract or withdraw
 
@@ -104,7 +122,7 @@ The native tests cover independent fanout streams, sequence gaps, projection ack
 cmd/servicefederator  HTTP process
 cmd/fixture-service   real probe target
 cmd/legacy-fixture    original v1 stock-data writer
-internal/discovery    local service and endpoint snapshots
+internal/discovery    cached immutable local service snapshots
 internal/exporter     immutable export epochs and fanout
 internal/exchange     HTTP delivery and receive streams
 internal/reconcile    pending-message controller

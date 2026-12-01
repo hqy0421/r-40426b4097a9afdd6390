@@ -4,6 +4,16 @@
 
 A display key such as `default/catalog` selects competing exports; it is not an identity. The local service identity is `(cluster_id, service_uid)`. Each mutation produces a higher export epoch, while each endpoint carries its own instance generation. This separation allows an operator to withdraw and recreate a display name without a delayed message reviving the old service or an old health lease certifying a new process.
 
+## Discovery snapshots
+
+The discovery layer serves an immutable `Snapshot` per local service. A snapshot is keyed by the store's service revision and update timestamp: an unchanged service is answered from memory without re-reading the endpoint table, while a changed revision rebuilds the canonical view in one consistent read. Ports are ordered by name and endpoints by UID, matching the export digest's canonical order, so the same service content always yields the same digest. Because the digest depends only on content — never on cache state, map iteration or prior read order — a cache miss, an invalidation or a process restart rebuilds the identical digest.
+
+Handing a snapshot to a reader returns a frozen value: later mutations build a new revision and never alter a snapshot already exported.
+
+## Incremental endpoint changes
+
+Endpoint changes are deltas, not whole-set replacements. A single-instance update upserts or deletes only the endpoint UIDs it names inside its own transaction, so two concurrent changes to different endpoints both survive; neither rewrites the other's rows. A full replacement reads the current generation and writes in one transaction, so a stale read-modify-write cannot erase an endpoint added in between. The returned service is read after the writes in the same transaction, so it reflects the committed result including any concurrent change that serialized first.
+
 ## Delivery boundary
 
 The producer writes the same serialized export record into one outbox per peer. Sequences are allocated independently because one consumer can be partitioned while another remains current. The consumer first persists an inbox row. Its contiguous acknowledgement stays unchanged until the row has updated the remote export view, created a decision revision, replaced the import and endpoint references, written a receipt and changed the inbox status within one SQLite transaction.

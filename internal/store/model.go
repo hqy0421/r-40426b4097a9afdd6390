@@ -236,10 +236,15 @@ func (r ExportRecord) Validate() error {
 	return nil
 }
 
+// CalculateDigest returns the canonical digest of the record. It never mutates
+// the receiver: the port and endpoint slices are copied before they are sorted,
+// so a caller can safely share them with another reader.
 func (r ExportRecord) CalculateDigest() (string, error) {
 	copyRecord := r
 	copyRecord.Digest = ""
 	copyRecord.CreatedAt = time.Time{}
+	copyRecord.Ports = append([]PortContract(nil), r.Ports...)
+	copyRecord.Endpoints = append([]Endpoint(nil), r.Endpoints...)
 	sort.Slice(copyRecord.Ports, func(i, j int) bool {
 		if copyRecord.Ports[i].Name == copyRecord.Ports[j].Name {
 			return copyRecord.Ports[i].Port < copyRecord.Ports[j].Port
@@ -249,7 +254,23 @@ func (r ExportRecord) CalculateDigest() (string, error) {
 	sort.Slice(copyRecord.Endpoints, func(i, j int) bool {
 		return copyRecord.Endpoints[i].UID < copyRecord.Endpoints[j].UID
 	})
-	payload, err := json.Marshal(copyRecord)
+	return hashRecord(copyRecord)
+}
+
+// CanonicalDigest is CalculateDigest for a record whose ports are already sorted
+// by name (unique names) and whose endpoints are already sorted by UID. It skips
+// the defensive copy and sort, which lets an incremental snapshot reuse its
+// already-ordered slices while producing byte-for-byte the same digest as a
+// full rebuild.
+func (r ExportRecord) CanonicalDigest() (string, error) {
+	copyRecord := r
+	copyRecord.Digest = ""
+	copyRecord.CreatedAt = time.Time{}
+	return hashRecord(copyRecord)
+}
+
+func hashRecord(record ExportRecord) (string, error) {
+	payload, err := json.Marshal(record)
 	if err != nil {
 		return "", fmt.Errorf("marshal digest payload: %w", err)
 	}

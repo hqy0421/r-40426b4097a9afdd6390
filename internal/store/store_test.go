@@ -3,7 +3,10 @@ package store_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"path/filepath"
+	"sort"
+	"sync"
 	"testing"
 	"time"
 
@@ -147,6 +150,134 @@ func TestProbeIdentityPreventsAddressReuseLeak(t *testing.T) {
 	}
 	if _, err := database.Probe(ctx, newKey); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("new incarnation reused old health: %v", err)
+	}
+}
+
+func TestEndpointDeltaPreservesUnrelatedEndpoints(t *testing.T) {
+	ctx := context.Background()
+	database := openStore(t, "producer")
+	service := putCatalog(t, database, "svc-uid", 1, "ep-1", "fixture")
+	service.Endpoints = append(service.Endpoints, store.Endpoint{UID: "ep-2", ServiceUID: "svc-uid", Host: "fixture", InstanceGeneration: 1})
+	if _, err := database.PutService(ctx, service); err != nil {
+		t.Fatal(err)
+	}
+
+	updated, err := database.ApplyEndpointDelta(ctx, "svc-uid", store.EndpointDelta{
+		Generation: 2,
+		Upserts:    []store.Endpoint{{UID: "ep-1", Host: "10.0.0.9", InstanceGeneration: 2}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(updated.Endpoints) != 2 {
+		t.Fatalf("endpoint delta dropped a sibling: %+v", updated.Endpoints)
+	}
+	byUID := map[string]store.Endpoint{}
+	for _, e := range updated.Endpoints {
+		byUID[e.UID] = e
+	}
+	if byUID["ep-2"].Host != "fixture" {
+		t.Fatalf("unrelated endpoint mutated: %+v", byUID["ep-2"])
+	}
+	if byUID["ep-1"].Host != "10.0.0.9" || byUID["ep-1"].InstanceGeneration != 2 {
+		t.Fatalf("target endpoint not updated: %+v", byUID["ep-1"])
+	}
+
+	reduced, err := database.ApplyEndpointDelta(ctx, "svc-uid", store.EndpointDelta{Generation: 3, Deletes: []string{"ep-2"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(reduced.Endpoints) != 1 || reduced.Endpoints[0].UID != "ep-1" {
+		t.Fatalf("delete lost or removed the wrong endpoint: %+v", reduced.Endpoints)
+	}
+}
+
+func TestConcurrentEndpointDeltasAllSurvive(t *testing.T) {
+	ctx := context.Background()
+	database := openStore(t, "producer")
+	putCatalog(t, database, "svc-uid", 1, "seed", "fixture")
+
+	const writers = 16
+	var wg sync.WaitGroup
+	errs := make(chan error, writers)
+	for i := 0; i < writers; i++ {
+		wg.Add(1)
+		go func(index int) {
+			defer wg.Done()
+			uid := fmt.Sprintf("ep-%02d", index)
+			_, err := database.ApplyEndpointDelta(ctx, "svc-uid", store.EndpointDelta{
+				Generation: 0,
+				Upserts:    []store.Endpoint{{UID: uid, Host: "fixture", InstanceGeneration: 1}},
+			})
+			errs <- err
+		}(i)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatalf("concurrent delta failed: %v", err)
+		}
+	}
+	service, err := database.Service(ctx, "svc-uid")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(service.Endpoints) != writers+1 {
+		t.Fatalf("lost concurrent endpoints: have %d want %d", len(service.Endpoints), writers+1)
+	}
+	if service.Revision != int64(writers+1) {
+		t.Fatalf("revision did not advance once per delta: %d", service.Revision)
+	}
+}
+
+func TestReplaceServiceEndpointsIsAtomicAndGenerationBounded(t *testing.T) {
+	ctx := context.Background()
+	database := openStore(t, "producer")
+	putCatalog(t, database, "svc-uid", 1, "ep-1", "fixture")
+
+	if _, err := database.ReplaceServiceEndpoints(ctx, "svc-uid", 2, []store.Endpoint{
+		{UID: "ep-2", Host: "fixture", InstanceGeneration: 2},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	service, err := database.Service(ctx, "svc-uid")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if service.Generation != 2 || len(service.Endpoints) != 1 || service.Endpoints[0].UID != "ep-2" {
+		t.Fatalf("replacement did not apply: %+v", service)
+	}
+	if _, err := database.ReplaceServiceEndpoints(ctx, "svc-uid", 1, nil); !errors.Is(err, store.ErrStaleGeneration) {
+		t.Fatalf("stale replacement was accepted: %v", err)
+	}
+}
+
+func TestCanonicalDigestMatchesCalculateDigest(t *testing.T) {
+	record := store.ExportRecord{ID: "snapshot", SourceCluster: "cluster", ServiceUID: "svc", Namespace: "default", Name: "svc",
+		Epoch: 1, Generation: 2,
+		Ports: []store.PortContract{
+			{Name: "grpc", Protocol: "tcp", Port: 9090, TargetPort: 19090},
+			{Name: "http", Protocol: "http", Port: 80, TargetPort: 18081},
+		},
+		Endpoints: []store.Endpoint{
+			{UID: "ep-2", ServiceUID: "svc", Host: "10.0.0.2", InstanceGeneration: 2},
+			{UID: "ep-1", ServiceUID: "svc", Host: "10.0.0.1", InstanceGeneration: 2},
+		}}
+	canonical, err := record.CalculateDigest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// CanonicalDigest expects already-sorted input; sort the same way the
+	// full rebuild would.
+	record.Ports = store.CanonicalPorts(record.Ports)
+	sort.Slice(record.Endpoints, func(i, j int) bool { return record.Endpoints[i].UID < record.Endpoints[j].UID })
+	fast, err := record.CanonicalDigest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if canonical != fast {
+		t.Fatalf("digest paths disagree: calculate=%s canonical=%s", canonical, fast)
 	}
 }
 

@@ -28,20 +28,22 @@ type WithdrawRequest struct {
 }
 
 func (e *Exporter) Publish(ctx context.Context, request PublishRequest) (store.ExportRecord, []store.Envelope, error) {
-	service, err := e.catalog.Get(ctx, request.ServiceUID)
+	revision, err := e.catalog.Revision(ctx, request.ServiceUID)
 	if err != nil {
 		return store.ExportRecord{}, nil, err
 	}
+	service := revision.Service
 	record := store.ExportRecord{SourceCluster: service.ClusterID, ServiceUID: service.UID, Namespace: service.Namespace,
 		Name: service.Name, Generation: service.Generation, Ports: service.Ports, Endpoints: service.Endpoints}
 	return e.store.QueueExport(ctx, record, request.Peers)
 }
 
 func (e *Exporter) Withdraw(ctx context.Context, request WithdrawRequest) (store.ExportRecord, []store.Envelope, error) {
-	service, err := e.catalog.Get(ctx, request.ServiceUID)
+	revision, err := e.catalog.Revision(ctx, request.ServiceUID)
 	if err != nil {
 		return store.ExportRecord{}, nil, err
 	}
+	service := revision.Service
 	last, err := e.store.LastExport(ctx, request.ServiceUID)
 	if err != nil && err != store.ErrNotFound {
 		return store.ExportRecord{}, nil, err

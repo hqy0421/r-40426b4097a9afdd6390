@@ -70,7 +70,11 @@ func (a *App) Handler() http.Handler {
 	mux.HandleFunc("GET /v1/services", a.listServices)
 	mux.HandleFunc("POST /v1/services", a.putService)
 	mux.HandleFunc("GET /v1/services/{uid}", a.getService)
+	mux.HandleFunc("GET /v1/services/{uid}/snapshot", a.getServiceSnapshot)
 	mux.HandleFunc("PUT /v1/services/{uid}/endpoints", a.replaceEndpoints)
+	mux.HandleFunc("POST /v1/services/{uid}/endpoints", a.replaceEndpoints)
+	mux.HandleFunc("PUT /v1/services/{uid}/endpoints/{endpoint_uid}", a.upsertEndpoint)
+	mux.HandleFunc("DELETE /v1/services/{uid}/endpoints/{endpoint_uid}", a.removeEndpoint)
 	mux.HandleFunc("POST /v1/exports/{uid}", a.publish)
 	mux.HandleFunc("DELETE /v1/exports/{uid}", a.withdraw)
 	mux.HandleFunc("GET /v1/outbox/{peer}", a.outbox)
@@ -159,6 +163,14 @@ func (a *App) getService(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, value)
 }
+func (a *App) getServiceSnapshot(w http.ResponseWriter, r *http.Request) {
+	value, err := a.Discovery.Revision(r.Context(), r.PathValue("uid"))
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, value)
+}
 func (a *App) replaceEndpoints(w http.ResponseWriter, r *http.Request) {
 	var request struct {
 		Generation int64            `json:"generation"`
@@ -169,6 +181,37 @@ func (a *App) replaceEndpoints(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	value, err := a.Discovery.ReplaceEndpoints(r.Context(), r.PathValue("uid"), request.Generation, request.Endpoints)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, value)
+}
+func (a *App) upsertEndpoint(w http.ResponseWriter, r *http.Request) {
+	var request struct {
+		Generation int64          `json:"generation"`
+		Endpoint   store.Endpoint `json:"endpoint"`
+	}
+	if err := decodeJSON(r, &request); err != nil {
+		writeError(w, err)
+		return
+	}
+	value, err := a.Discovery.UpsertEndpoint(r.Context(), r.PathValue("uid"), request.Generation, request.Endpoint)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, value)
+}
+func (a *App) removeEndpoint(w http.ResponseWriter, r *http.Request) {
+	var request struct {
+		Generation int64 `json:"generation"`
+	}
+	if err := decodeOptionalJSON(r, &request); err != nil {
+		writeError(w, err)
+		return
+	}
+	value, err := a.Discovery.RemoveEndpoint(r.Context(), r.PathValue("uid"), request.Generation, r.PathValue("endpoint_uid"))
 	if err != nil {
 		writeError(w, err)
 		return
@@ -325,6 +368,20 @@ func decodeJSON(r *http.Request, target any) error {
 	decoder := json.NewDecoder(io.LimitReader(r.Body, 1<<20))
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(target); err != nil {
+		return fmt.Errorf("invalid json body: %w", err)
+	}
+	return nil
+}
+
+// decodeOptionalJSON accepts an empty body for actions where every field has a
+// zero-value default, such as deleting one endpoint at the current generation.
+func decodeOptionalJSON(r *http.Request, target any) error {
+	decoder := json.NewDecoder(io.LimitReader(r.Body, 1<<20))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(target); err != nil {
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
 		return fmt.Errorf("invalid json body: %w", err)
 	}
 	return nil

@@ -13,6 +13,82 @@ import (
 	"servicefederator/internal/store"
 )
 
+func TestIncrementalEndpointUpdateAndSnapshotStability(t *testing.T) {
+	producerStore := openStore(t, "producer")
+	producer := app.New(app.Config{Store: producerStore})
+	handler := producer.Handler()
+	postJSON(t, handler, "/v1/services", map[string]any{"uid": "catalog-uid", "namespace": "default", "name": "catalog", "generation": 1,
+		"ports":     []map[string]any{{"name": "http", "protocol": "http", "port": 80, "target_port": 18081}},
+		"endpoints": []map[string]any{{"uid": "catalog-1", "host": "127.0.0.1", "instance_generation": 1}}}, http.StatusCreated)
+
+	first := getJSON(t, handler, "/v1/services/catalog-uid/snapshot", http.StatusOK)
+	var firstSnapshot struct {
+		Digest  string        `json:"digest"`
+		Service store.Service `json:"service"`
+	}
+	if err := json.Unmarshal(first, &firstSnapshot); err != nil {
+		t.Fatal(err)
+	}
+
+	// Add one instance without replacing the existing endpoint.
+	putJSON(t, handler, "/v1/services/catalog-uid/endpoints/catalog-2",
+		map[string]any{"endpoint": map[string]any{"uid": "catalog-2", "host": "127.0.0.1", "instance_generation": 1}}, http.StatusOK)
+
+	second := getJSON(t, handler, "/v1/services/catalog-uid/snapshot", http.StatusOK)
+	var secondSnapshot struct {
+		Digest  string        `json:"digest"`
+		Service store.Service `json:"service"`
+	}
+	if err := json.Unmarshal(second, &secondSnapshot); err != nil {
+		t.Fatal(err)
+	}
+	if len(secondSnapshot.Service.Endpoints) != 2 {
+		t.Fatalf("incremental add lost an endpoint: %+v", secondSnapshot.Service.Endpoints)
+	}
+	if firstSnapshot.Digest == secondSnapshot.Digest {
+		t.Fatal("snapshot digest did not change after an endpoint was added")
+	}
+	if len(firstSnapshot.Service.Endpoints) != 1 {
+		t.Fatalf("previously read snapshot changed: %+v", firstSnapshot.Service.Endpoints)
+	}
+
+	// Deleting one endpoint preserves the other.
+	deleteJSON(t, handler, "/v1/services/catalog-uid/endpoints/catalog-1", nil, http.StatusOK)
+	third := getJSON(t, handler, "/v1/services/catalog-uid/snapshot", http.StatusOK)
+	var thirdSnapshot struct {
+		Service store.Service `json:"service"`
+	}
+	if err := json.Unmarshal(third, &thirdSnapshot); err != nil {
+		t.Fatal(err)
+	}
+	if len(thirdSnapshot.Service.Endpoints) != 1 || thirdSnapshot.Service.Endpoints[0].UID != "catalog-2" {
+		t.Fatalf("incremental delete removed the wrong endpoint: %+v", thirdSnapshot.Service.Endpoints)
+	}
+}
+
+func TestPublishUsesImmutableSnapshot(t *testing.T) {
+	ctx := context.Background()
+	producerStore := openStore(t, "producer")
+	producer := app.New(app.Config{Store: producerStore})
+	handler := producer.Handler()
+	putJSON(t, handler, "/v1/peers/consumer", map[string]any{"base_url": "http://127.0.0.1:1"}, http.StatusOK)
+	postJSON(t, handler, "/v1/services", map[string]any{"uid": "svc-uid", "namespace": "default", "name": "svc", "generation": 1,
+		"ports":     []map[string]any{{"name": "http", "protocol": "http", "port": 80, "target_port": 18081}},
+		"endpoints": []map[string]any{{"uid": "ep-1", "host": "127.0.0.1", "instance_generation": 1}}}, http.StatusCreated)
+
+	postJSON(t, handler, "/v1/exports/svc-uid", map[string]any{"peers": []string{"consumer"}}, http.StatusCreated)
+	pending, err := producerStore.PendingOutbox(ctx, "consumer", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pending) != 1 || pending[0].Record.Generation != 1 {
+		t.Fatalf("publish did not queue the revision: %+v", pending)
+	}
+	if pending[0].Record.Digest == "" {
+		t.Fatal("queued record has no immutable digest")
+	}
+}
+
 func TestTwoProcessPublishSyncProjectAndWithdraw(t *testing.T) {
 	ctx := context.Background()
 	producerStore := openStore(t, "producer")
